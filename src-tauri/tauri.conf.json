@@ -26,7 +26,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage"],
+    "targets": [
+      "deb",
+      "appimage"
+    ],
     "category": "Game",
     "shortDescription": "Track your Steam to GOG DRM-free game migration and live deals",
     "longDescription": "Desktop utility to scan your Steam library and wishlist, match titles against the GOG DRM-free catalog, track deals, and export migration lists.",
