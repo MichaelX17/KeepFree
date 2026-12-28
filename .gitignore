@@ -1,6 +1,57 @@
+# Dependencies
 node_modules/
+.pnpm-store/
+
+# Frontend / Vite / TypeScript build outputs & caches
 dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Rust / Tauri build artifacts & release bundles
+target/
 src-tauri/target/
+src-tauri/WixTools/
+*.rs.bk
+*.pdb
+*.AppImage
+*.deb
+release_notes.md
+
+# Local SQLite databases & exported reports
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+keepfree_report.*
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Editor & IDE files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+*~
+
+# OS metadata
 .DS_Store
+Thumbs.db
+Desktop.ini

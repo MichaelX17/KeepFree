@@ -1,0 +1,238 @@
+name: Build & Release AppImage
+
+on:
+  push:
+    branches:
+      - production
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type (when a previous release exists)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      notes:
+        description: "Optional extra release notes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'push' &&
+        !startsWith(github.event.head_commit.message, 'chore(release):') &&
+        (
+          contains(github.event.head_commit.message, 'create a release') ||
+          contains(github.event.head_commit.message, '[release]')
+        )
+      )
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libfuse2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri
+
+      - name: Determine next release version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUMP_TYPE: ${{ inputs.bump || 'patch' }}
+        run: |
+          LATEST_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+
+          if [[ -n "$LATEST_TAG" && "$LATEST_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+
+            case "$BUMP_TYPE" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              *)
+                PATCH=$((PATCH + 1))
+                ;;
+            esac
+
+            NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            PREV_TAG="$LATEST_TAG"
+          else
+            NEW_VERSION=$(node -p "require('./package.json').version")
+            PREV_TAG=""
+          fi
+
+          NEW_TAG="v${NEW_VERSION}"
+          echo "Previous release tag: ${PREV_TAG:-none}"
+          echo "Next release tag: ${NEW_TAG}"
+
+          {
+            echo "new_version=${NEW_VERSION}"
+            echo "new_tag=${NEW_TAG}"
+            echo "prev_tag=${PREV_TAG}"
+            echo "branch=${GITHUB_REF_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Bump version in project manifests
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.NEW_VERSION;
+
+            // Update package.json
+            const pkgPath = "package.json";
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            pkg.version = v;
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+
+            // Update src-tauri/tauri.conf.json
+            const confPath = "src-tauri/tauri.conf.json";
+            const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+            conf.version = v;
+            fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+
+            // Update src-tauri/Cargo.toml ([package] version)
+            const cargoPath = "src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const updatedCargo = cargo.replace(
+              /(\[package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
+              `$1${v}$2`
+            );
+            fs.writeFileSync(cargoPath, updatedCargo);
+          '
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build KeepFree AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: pnpm tauri build --bundles appimage
+
+      - name: Generate release notes
+        env:
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          NEW_TAG: ${{ steps.version.outputs.new_tag }}
+          EXTRA_NOTES: ${{ inputs.notes || '' }}
+        run: |
+          {
+            if [[ -n "$EXTRA_NOTES" ]]; then
+              echo "$EXTRA_NOTES"
+              echo ""
+            fi
+
+            echo "## What's Changed"
+            echo ""
+
+            if [[ -n "$PREV_TAG" ]]; then
+              COMMITS=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)" | grep -vE '^- chore\(release\):' || true)
+            else
+              COMMITS=$(git log --no-merges --pretty=format:"- %s (%h)" | grep -vE '^- chore\(release\):' || true)
+            fi
+
+            if [[ -n "$COMMITS" ]]; then
+              echo "$COMMITS"
+            else
+              echo "- Maintenance release."
+            fi
+
+            if [[ -n "$PREV_TAG" ]]; then
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${NEW_TAG}"
+            fi
+          } > release_notes.md
+
+          cat release_notes.md
+
+      - name: Commit and push version bump to branch
+        env:
+          NEW_TAG: ${{ steps.version.outputs.new_tag }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${NEW_TAG} [skip ci]"
+            git push origin "HEAD:${BRANCH}"
+          else
+            echo "Version files already match ${NEW_TAG}; skipping version bump commit."
+          fi
+
+      - name: Publish GitHub Release with AppImage
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: ${{ steps.version.outputs.new_tag }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          shopt -s nullglob
+          APPIMAGES=(src-tauri/target/release/bundle/appimage/*.AppImage)
+
+          if [[ ${#APPIMAGES[@]} -eq 0 ]]; then
+            echo "Error: No AppImage found in src-tauri/target/release/bundle/appimage/"
+            exit 1
+          fi
+
+          gh release create "${NEW_TAG}" "${APPIMAGES[@]}" \
+            --title "KeepFree - ${NEW_TAG}" \
+            --notes-file release_notes.md \
+            --target "${BRANCH}" \
+            --latest
