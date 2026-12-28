@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=KeepFree
+GenericName=DRM-Free Game Migration Tracker
+Comment=Track your Steam to GOG DRM-free game migration and live deals
+Exec=keepfree
+Icon=keepfree
+Terminal=false
+Categories=Game;Utility;
+Keywords=keepfree;steam;gog;games;library;migration;drm-free;wishlist;
+StartupWMClass=keepfree
+StartupNotify=true

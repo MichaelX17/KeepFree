@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default desktop capabilities for KeepFree","local":true,"windows":["main"],"permissions":["core:default","dialog:default",{"identifier":"opener:allow-open-url","allow":[{"url":"https://store.steampowered.com/**"},{"url":"https://steamcommunity.com/**"},{"url":"https://www.gog.com/**"},{"url":"https://gog.com/**"}]}]}}
