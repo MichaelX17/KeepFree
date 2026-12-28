@@ -1,6 +1,6 @@
 [package]
 name = "keepfree"
-version = "0.1.0"
+version = "0.1.1"
 description = "KeepFree — Steam to GOG DRM-free migration tracker, matcher, and exporter"
 authors = ["Miguel"]
 edition = "2021"
