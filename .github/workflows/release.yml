@@ -60,7 +60,8 @@ jobs:
             patchelf \
             libssl-dev \
             libgtk-3-dev \
-            libfuse2
+            libfuse2 \
+            squashfs-tools
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -164,6 +165,41 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: pnpm tauri build --bundles appimage
+
+      - name: Recompress AppImage (zstd level 22, 1M blocks)
+        run: |
+          shopt -s nullglob
+          BUNDLE_DIR="src-tauri/target/release/bundle/appimage"
+          APPIMAGES=("${BUNDLE_DIR}"/*.AppImage)
+          APPDIRS=("${BUNDLE_DIR}"/*.AppDir)
+
+          if [[ ${#APPIMAGES[@]} -ne 1 || ${#APPDIRS[@]} -ne 1 ]]; then
+            echo "Error: Expected exactly 1 AppImage and 1 AppDir in ${BUNDLE_DIR}"
+            ls -la "${BUNDLE_DIR}"
+            exit 1
+          fi
+
+          APPIMAGE="${APPIMAGES[0]}"
+          APPDIR="${APPDIRS[0]}"
+          BEFORE_SIZE=$(du -h "${APPIMAGE}" | cut -f1)
+          OFFSET=$("${APPIMAGE}" --appimage-offset)
+
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          mksquashfs "${APPDIR}" "${TMP_DIR}/payload.sqfs" \
+            -root-owned -noappend -comp zstd -b 1M -Xcompression-level 22 -no-progress
+
+          head -c "${OFFSET}" "${APPIMAGE}" > "${TMP_DIR}/repacked.AppImage"
+          cat "${TMP_DIR}/payload.sqfs" >> "${TMP_DIR}/repacked.AppImage"
+          chmod +x "${TMP_DIR}/repacked.AppImage"
+
+          # Verify the repacked AppImage runtime and SquashFS header
+          "${TMP_DIR}/repacked.AppImage" --appimage-offset >/dev/null
+          mv "${TMP_DIR}/repacked.AppImage" "${APPIMAGE}"
+
+          AFTER_SIZE=$(du -h "${APPIMAGE}" | cut -f1)
+          echo "AppImage recompressed: ${BEFORE_SIZE} -> ${AFTER_SIZE}"
 
       - name: Generate release notes
         env:
