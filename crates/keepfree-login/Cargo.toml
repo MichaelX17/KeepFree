@@ -1,0 +1,24 @@
+[package]
+name = "keepfree-login"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Small isolated wry webview helper (WebKitGTK on Linux, WebView2 on Windows) for GOG and Steam sign-in so KeepFree stays WebKit-free"
+
+[[bin]]
+name = "keepfree-login"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wry = { version = "0.55", default-features = false, features = ["os-webview"] }
+gtk = "0.18"
+webkit2gtk = "2.0"
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.55", default-features = false, features = ["os-webview"] }
+tao = "0.34"

@@ -50,37 +50,28 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install Tauri Linux system dependencies
+      - name: Install Linux build & AppImage dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev \
+            pkg-config \
             libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl-dev \
+            libx11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
             libfuse2 \
-            squashfs-tools
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
+            squashfs-tools \
+            curl
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: ./src-tauri
 
       - name: Determine next release version
         id: version
@@ -113,7 +104,14 @@ jobs:
             NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
             PREV_TAG="$LATEST_TAG"
           else
-            NEW_VERSION=$(node -p "require('./package.json').version")
+            NEW_VERSION=$(python3 -c '
+import re, pathlib
+text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+m = re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
+if not m:
+    raise SystemExit("Could not find [workspace.package] version in Cargo.toml")
+print(m.group(1))
+')
             PREV_TAG=""
           fi
 
@@ -128,59 +126,69 @@ jobs:
             echo "branch=${GITHUB_REF_NAME}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Bump version in project manifests
+      - name: Bump version in Cargo.toml
         env:
           NEW_VERSION: ${{ steps.version.outputs.new_version }}
         run: |
-          node -e '
-            const fs = require("fs");
-            const v = process.env.NEW_VERSION;
+          python3 -c '
+import os, re, pathlib
+v = os.environ["NEW_VERSION"]
+p = pathlib.Path("Cargo.toml")
+text = p.read_text(encoding="utf-8")
+updated, count = re.subn(
+    r"(\[workspace\.package\][\s\S]*?^version\s*=\s*\")[^\"]+(\")",
+    rf"\g<1>{v}\g<2>",
+    text,
+    count=1,
+    flags=re.M,
+)
+if count != 1:
+    raise SystemExit("Failed to update [workspace.package] version in Cargo.toml")
+p.write_text(updated, encoding="utf-8")
+'
 
-            // Update package.json
-            const pkgPath = "package.json";
-            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-            pkg.version = v;
-            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+      - name: Build native Rust release binaries
+        run: cargo build --release --workspace
 
-            // Update src-tauri/tauri.conf.json
-            const confPath = "src-tauri/tauri.conf.json";
-            const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
-            conf.version = v;
-            fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
-
-            // Update src-tauri/Cargo.toml ([package] version)
-            const cargoPath = "src-tauri/Cargo.toml";
-            const cargo = fs.readFileSync(cargoPath, "utf8");
-            const updatedCargo = cargo.replace(
-              /(\[package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
-              `$1${v}$2`
-            );
-            fs.writeFileSync(cargoPath, updatedCargo);
-          '
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build KeepFree AppImage
+      - name: Package KeepFree AppImage (zstd level 22, 1M blocks)
         env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          ARCH: x86_64
           APPIMAGE_EXTRACT_AND_RUN: 1
-        run: pnpm tauri build --bundles appimage
-
-      - name: Recompress AppImage (zstd level 22, 1M blocks)
         run: |
-          shopt -s nullglob
-          BUNDLE_DIR="src-tauri/target/release/bundle/appimage"
-          APPIMAGES=("${BUNDLE_DIR}"/*.AppImage)
-          APPDIRS=("${BUNDLE_DIR}"/*.AppDir)
+          BUNDLE_DIR="target/release/bundle/appimage"
+          APPDIR="${BUNDLE_DIR}/KeepFree.AppDir"
+          APPIMAGE="${BUNDLE_DIR}/KeepFree_${NEW_VERSION}_amd64.AppImage"
 
-          if [[ ${#APPIMAGES[@]} -ne 1 || ${#APPDIRS[@]} -ne 1 ]]; then
-            echo "Error: Expected exactly 1 AppImage and 1 AppDir in ${BUNDLE_DIR}"
-            ls -la "${BUNDLE_DIR}"
-            exit 1
-          fi
+          rm -rf "${BUNDLE_DIR}"
+          mkdir -p \
+            "${APPDIR}/usr/bin" \
+            "${APPDIR}/usr/share/applications" \
+            "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
 
-          APPIMAGE="${APPIMAGES[0]}"
-          APPDIR="${APPDIRS[0]}"
+          install -m 755 target/release/keepfree "${APPDIR}/usr/bin/keepfree"
+          install -m 755 target/release/keepfree-login "${APPDIR}/usr/bin/keepfree-login"
+          install -m 644 crates/keepfree-app/assets/keepfree.desktop "${APPDIR}/usr/share/applications/keepfree.desktop"
+          install -m 644 crates/keepfree-app/assets/keepfree.desktop "${APPDIR}/keepfree.desktop"
+          install -m 644 crates/keepfree-app/assets/app-logo.png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/keepfree.png"
+          install -m 644 crates/keepfree-app/assets/app-logo.png "${APPDIR}/keepfree.png"
+          ln -sf keepfree.png "${APPDIR}/.DirIcon"
+
+          cat <<'EOF' > "${APPDIR}/AppRun"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export PATH="${HERE}/usr/bin:${PATH}"
+          exec "${HERE}/usr/bin/keepfree" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          curl -fSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+
+          /tmp/appimagetool --no-appstream "${APPDIR}" "${APPIMAGE}"
+
           BEFORE_SIZE=$(du -h "${APPIMAGE}" | cut -f1)
           OFFSET=$("${APPIMAGE}" --appimage-offset)
 
@@ -194,12 +202,11 @@ jobs:
           cat "${TMP_DIR}/payload.sqfs" >> "${TMP_DIR}/repacked.AppImage"
           chmod +x "${TMP_DIR}/repacked.AppImage"
 
-          # Verify the repacked AppImage runtime and SquashFS header
           "${TMP_DIR}/repacked.AppImage" --appimage-offset >/dev/null
           mv "${TMP_DIR}/repacked.AppImage" "${APPIMAGE}"
 
           AFTER_SIZE=$(du -h "${APPIMAGE}" | cut -f1)
-          echo "AppImage recompressed: ${BEFORE_SIZE} -> ${AFTER_SIZE}"
+          echo "AppImage built & recompressed: ${BEFORE_SIZE} -> ${AFTER_SIZE}"
 
       - name: Generate release notes
         env:
@@ -244,7 +251,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+          git add Cargo.toml Cargo.lock
 
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): ${NEW_TAG} [skip ci]"
@@ -260,10 +267,10 @@ jobs:
           BRANCH: ${{ steps.version.outputs.branch }}
         run: |
           shopt -s nullglob
-          APPIMAGES=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          APPIMAGES=(target/release/bundle/appimage/*.AppImage)
 
           if [[ ${#APPIMAGES[@]} -eq 0 ]]; then
-            echo "Error: No AppImage found in src-tauri/target/release/bundle/appimage/"
+            echo "Error: No AppImage found in target/release/bundle/appimage/"
             exit 1
           fi
 

@@ -1,17 +1,5 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
-# Frontend / Vite / TypeScript build outputs & caches
-dist/
-dist-ssr/
-.vite/
-*.tsbuildinfo
-
-# Rust / Tauri build artifacts & release bundles
+# Rust build artifacts & release bundles
 target/
-src-tauri/target/
-src-tauri/WixTools/
 *.rs.bk
 *.pdb
 *.AppImage
@@ -34,10 +22,6 @@ keepfree_report.*
 
 # Logs
 *.log
-npm-debug.log*
-pnpm-debug.log*
-yarn-debug.log*
-yarn-error.log*
 
 # Editor & IDE files
 .vscode/*
