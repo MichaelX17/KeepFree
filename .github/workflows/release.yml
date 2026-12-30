@@ -81,14 +81,15 @@ jobs:
           BUMP_TYPE: ${{ inputs.bump || 'patch' }}
         run: |
           LATEST_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
-          CARGO_VERSION=$(python3 -c '
-import re, pathlib
-text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
-m = re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
-if not m:
-    raise SystemExit("Could not find [workspace.package] version in Cargo.toml")
-print(m.group(1))
-')
+          CARGO_VERSION=$(python3 - <<'PY'
+          import re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          if not m:
+              raise SystemExit("Could not find [workspace.package] version in Cargo.toml")
+          print(m.group(1))
+          PY
+          )
 
           if [[ -n "$LATEST_TAG" && "$LATEST_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             MAJOR="${BASH_REMATCH[1]}"
@@ -96,11 +97,7 @@ print(m.group(1))
             PATCH="${BASH_REMATCH[3]}"
             PREV_TAG="$LATEST_TAG"
 
-            USE_CARGO=$(python3 -c "
-c = tuple(int(x) for x in '${CARGO_VERSION}'.split('.'))
-t = (${MAJOR}, ${MINOR}, ${PATCH})
-print('yes' if c > t else 'no')
-")
+            USE_CARGO=$(python3 -c "c=tuple(int(x) for x in '${CARGO_VERSION}'.split('.')); t=(${MAJOR},${MINOR},${PATCH}); print('yes' if c > t else 'no')")
             if [[ "$USE_CARGO" == "yes" && "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
               NEW_VERSION="${CARGO_VERSION}"
             else
@@ -140,22 +137,22 @@ print('yes' if c > t else 'no')
         env:
           NEW_VERSION: ${{ steps.version.outputs.new_version }}
         run: |
-          python3 -c '
-import os, re, pathlib
-v = os.environ["NEW_VERSION"]
-p = pathlib.Path("Cargo.toml")
-text = p.read_text(encoding="utf-8")
-updated, count = re.subn(
-    r"(\[workspace\.package\][\s\S]*?^version\s*=\s*\")[^\"]+(\")",
-    rf"\g<1>{v}\g<2>",
-    text,
-    count=1,
-    flags=re.M,
-)
-if count != 1:
-    raise SystemExit("Failed to update [workspace.package] version in Cargo.toml")
-p.write_text(updated, encoding="utf-8")
-'
+          python3 - <<'PY'
+          import os, re, pathlib
+          v = os.environ["NEW_VERSION"]
+          p = pathlib.Path("Cargo.toml")
+          text = p.read_text(encoding="utf-8")
+          updated, count = re.subn(
+              r"(\[workspace\.package\][\s\S]*?^version\s*=\s*\")[^\"]+(\")",
+              rf"\g<1>{v}\g<2>",
+              text,
+              count=1,
+              flags=re.M,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update [workspace.package] version in Cargo.toml")
+          p.write_text(updated, encoding="utf-8")
+          PY
 
       - name: Build native Rust release binaries
         run: cargo build --release --workspace
