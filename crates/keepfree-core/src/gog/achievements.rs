@@ -104,6 +104,20 @@ pub fn parse_gog_achievements_json(
     Ok(out)
 }
 
+fn is_allowed_gog_manifest_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "gog.com"
+        || host.ends_with(".gog.com")
+        || host.ends_with(".gog-statics.com")
+        || host.ends_with(".gogcdn.net")
+}
+
 /// Attempt to discover a GOG game's Galaxy `client_id` when it differs from `product_id`.
 async fn resolve_galaxy_client_id(
     client: &Client,
@@ -149,7 +163,7 @@ async fn resolve_galaxy_client_id(
             }
             // Also check build manifest link if present (v2 meta JSON often carries `clientId`)
             if let Some(link) = b.get("link").and_then(Value::as_str) {
-                if link.starts_with("https://") {
+                if is_allowed_gog_manifest_url(link) {
                     if let Ok(mresp) = client.get(link).send().await {
                         if mresp.status().is_success() {
                             if let Ok(mdoc) = mresp.json::<Value>().await {

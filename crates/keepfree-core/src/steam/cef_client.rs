@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -81,6 +81,29 @@ pub fn ensure_debug_flag(configured: &str) -> bool {
     created_or_exists
 }
 
+/// Remove `.cef-enable-remote-debugging` from all detected Steam roots when the user disables CEF.
+pub fn remove_debug_flag(configured: &str) -> bool {
+    let roots = candidate_steam_roots(configured);
+    let mut removed_any = false;
+    for root in roots {
+        let flag = root.join(FLAG_FILE);
+        if flag.is_file() && std::fs::remove_file(&flag).is_ok() {
+            removed_any = true;
+        }
+    }
+    removed_any
+}
+
+fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let sock_addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid debugger address {}: {}", addr, e))?;
+    let stream = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("connect {} failed: {}", addr, e))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    Ok(stream)
+}
 #[derive(Debug, Clone)]
 struct RunningWebhelper {
     debugging: bool,
@@ -210,10 +233,7 @@ fn candidate_addr(configured: &str, helper: Option<&RunningWebhelper>) -> String
 }
 
 fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Result<Value, String> {
-    let mut stream = TcpStream::connect(addr)
-        .map_err(|e| format!("connect {} failed: {}", addr, e))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = connect_tcp_with_timeout(addr, timeout)?;
 
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -262,10 +282,15 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Result<Value, Str
             .map_err(|e| format!("read body failed: {}", e))?;
         String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 from debugger: {}", e))?
     } else {
+        const MAX_BODY: u64 = 16 * 1024 * 1024;
         let mut buf = String::new();
         reader
+            .take(MAX_BODY + 1)
             .read_to_string(&mut buf)
             .map_err(|e| format!("read failed: {}", e))?;
+        if buf.len() as u64 > MAX_BODY {
+            return Err("debugger response exceeded 16 MiB limit".to_string());
+        }
         buf
     };
 
@@ -302,10 +327,8 @@ struct SimpleWebSocket {
 
 impl SimpleWebSocket {
     fn connect(addr: &str, path: &str, timeout: Duration) -> Result<Self, String> {
-        let mut stream = TcpStream::connect(addr)
-            .map_err(|e| format!("WebSocket connect {} failed: {}", addr, e))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let mut stream = connect_tcp_with_timeout(addr, timeout)
+            .map_err(|e| format!("WebSocket {}", e))?;
 
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("rng failed: {}", e))?;
@@ -438,6 +461,9 @@ impl SimpleWebSocket {
                     let _ = self.reader.get_mut().write_all(&[0x8a, 0x80, 0, 0, 0, 0]);
                 }
                 0x0 | 0x1 => {
+                    if msg.len().saturating_add(data.len()) > 32 * 1024 * 1024 {
+                        return Err("WebSocket message exceeded 32 MiB limit".to_string());
+                    }
                     msg.extend_from_slice(&data);
                     if fin {
                         return String::from_utf8(msg)
@@ -450,46 +476,70 @@ impl SimpleWebSocket {
     }
 }
 
-fn eval_js(addr: &str, expression: &str) -> Result<Value, String> {
-    let path = find_shared_context_ws_path(addr)?;
-    let mut ws = SimpleWebSocket::connect(addr, &path, EVAL_TIMEOUT)?;
-    let cmd = json!({
-        "id": 1,
-        "method": "Runtime.evaluate",
-        "params": {
-            "expression": expression,
-            "awaitPromise": true,
-            "returnByValue": true
-        }
-    });
-    ws.send_text(&cmd.to_string())?;
-
-    for _ in 0..64 {
-        let raw = ws.recv_text()?;
-        let doc: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid CDP reply JSON: {}", e))?;
-        if doc.get("id").and_then(Value::as_u64) != Some(1) {
-            continue;
-        }
-        if let Some(err) = doc.get("error") {
-            return Err(format!("Steam CDP error: {}", err));
-        }
-        let result = doc.get("result").and_then(|r| r.get("result"));
-        if let Some(exc) = doc.get("result").and_then(|r| r.get("exceptionDetails")) {
-            return Err(format!("Steam JS exception: {}", exc));
-        }
-        return Ok(result
-            .and_then(|r| r.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null));
-    }
-
-    Err("Timed out waiting for Steam SharedJSContext reply".to_string())
+/// Reusable CDP WebSocket session to Steam's `SharedJSContext` for batch achievement scans.
+pub struct CefSession {
+    ws: SimpleWebSocket,
+    next_id: u64,
 }
 
-/// Check whether the local Steam client is accessible right now (and ensure `.cef-enable-remote-debugging` is set).
+impl CefSession {
+    pub fn connect(addr: &str) -> Result<Self, String> {
+        let path = find_shared_context_ws_path(addr)?;
+        let ws = SimpleWebSocket::connect(addr, &path, EVAL_TIMEOUT)?;
+        Ok(Self { ws, next_id: 1 })
+    }
+
+    fn eval_js(&mut self, expression: &str) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let cmd = json!({
+            "id": id,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true
+            }
+        });
+        self.ws.send_text(&cmd.to_string())?;
+
+        for _ in 0..64 {
+            let raw = self.ws.recv_text()?;
+            let doc: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid CDP reply JSON: {}", e))?;
+            if doc.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(err) = doc.get("error") {
+                return Err(format!("Steam CDP error: {}", err));
+            }
+            let result = doc.get("result").and_then(|r| r.get("result"));
+            if let Some(exc) = doc.get("result").and_then(|r| r.get("exceptionDetails")) {
+                return Err(format!("Steam JS exception: {}", exc));
+            }
+            return Ok(result
+                .and_then(|r| r.get("value"))
+                .cloned()
+                .unwrap_or(Value::Null));
+        }
+
+        Err("Timed out waiting for Steam SharedJSContext reply".to_string())
+    }
+
+    pub fn read_achievements(&mut self, appid: u32) -> Result<Vec<CefAchievementRaw>, String> {
+        let script = build_achievements_script(appid);
+        let val = self.eval_js(&script)?;
+        parse_cef_achievements_value(appid, &val)
+    }
+}
+
+fn eval_js(addr: &str, expression: &str) -> Result<Value, String> {
+    let mut session = CefSession::connect(addr)?;
+    session.eval_js(expression)
+}
+
+/// Check whether the local Steam client debugger is accessible right now (read-only; never creates flag files).
 pub fn check_access(configured_steam_path: &str) -> SteamCefAccess {
-    let _ = ensure_debug_flag(configured_steam_path);
     let roots = candidate_steam_roots(configured_steam_path);
     let helper = inspect_running_webhelper();
     let addr = candidate_addr(configured_steam_path, helper.as_ref());
@@ -644,13 +694,8 @@ pub(crate) fn normalize_steam_icon_url(appid: u32, raw: &str) -> Option<String> 
     ))
 }
 
-/// Read a single game's achievements directly from an already-verified Steam CEF address.
-/// Works with zero API key and even when the user's Steam profile is private.
-pub fn read_achievements_from_cef_at_addr(
-    addr: &str,
-    appid: u32,
-) -> Result<Vec<CefAchievementRaw>, String> {
-    let script = format!(
+fn build_achievements_script(appid: u32) -> String {
+    format!(
         r#"(async () => {{
       if (typeof SteamClient !== 'object' || !SteamClient || !SteamClient.Apps || typeof SteamClient.Apps.GetMyAchievementsForApp !== 'function') {{
         return {{ ok: false, reason: 'unavailable' }};
@@ -687,9 +732,10 @@ pub fn read_achievements_from_cef_at_addr(
         return {{ ok: false, reason: String(e) }};
       }}
     }})()"#
-    );
+    )
+}
 
-    let val = eval_js(addr, &script)?;
+fn parse_cef_achievements_value(appid: u32, val: &Value) -> Result<Vec<CefAchievementRaw>, String> {
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
         let reason = val
             .get("reason")
@@ -765,6 +811,16 @@ pub fn read_achievements_from_cef_at_addr(
     }
 
     Ok(out)
+}
+
+/// Read a single game's achievements directly from an already-verified Steam CEF address.
+/// Works with zero API key and even when the user's Steam profile is private.
+pub fn read_achievements_from_cef_at_addr(
+    addr: &str,
+    appid: u32,
+) -> Result<Vec<CefAchievementRaw>, String> {
+    let mut session = CefSession::connect(addr)?;
+    session.read_achievements(appid)
 }
 
 /// Read a single game's achievements directly from the running Steam desktop client via CEF.

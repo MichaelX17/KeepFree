@@ -447,7 +447,7 @@ fn render_accounts_tab(
             ui,
             theme,
             "Local Steam Client",
-            "Read owned games, playtime, and achievements directly from Steam without logging in.",
+            "Enables Steam's local debug flag (.cef-enable-remote-debugging) to read owned games, playtime, and achievements without logging in. Disabling removes the flag.",
             126.0,
             |ui| {
                 toggle_switch(ui, theme, &mut state.draft.steam_cef_enabled);

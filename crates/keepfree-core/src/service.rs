@@ -21,13 +21,15 @@ use crate::models::{
     SyncProgressEvent, SyncSummary,
 };
 use crate::steam::achievements::{
-    fetch_steam_game_achievements, fetch_steam_game_achievements_with_cef,
+    fetch_steam_game_achievements, fetch_steam_game_achievements_with_session,
 };
 use crate::steam::api::{
     batch_resolve_store_items, fetch_owned_games_api, fetch_wishlist_appids, resolve_steam_id,
     StoreItemMeta,
 };
-use crate::steam::cef_client::{check_access, read_owned_games_from_cef};
+use crate::steam::cef_client::{
+    check_access, ensure_debug_flag, read_owned_games_from_cef, remove_debug_flag, CefSession,
+};
 use crate::steam::paste::parse_steam_paste;
 use crate::steam::vdf::{
     load_local_steam_accounts, load_owned_appids_from_packageinfo, load_owned_games_from_local_vdf,
@@ -231,6 +233,47 @@ fn icon_cache_dir() -> Option<PathBuf> {
     Some(base.join("com.miguel.keepfree").join("icon_cache"))
 }
 
+const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ICON_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn prune_icon_cache_once() {
+    static PRUNED: AtomicBool = AtomicBool::new(false);
+    if PRUNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(dir) = icon_cache_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((modified, len, entry.path()));
+            }
+        }
+    }
+    if total <= MAX_ICON_CACHE_BYTES {
+        return;
+    }
+    // Remove oldest cached icons first until under budget
+    files.sort_by_key(|(m, _, _)| *m);
+    for (_, len, path) in files {
+        if total <= MAX_ICON_CACHE_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 impl KeepFreeService {
     pub fn new(db: Database) -> Self {
         let http = Client::builder()
@@ -257,6 +300,11 @@ impl KeepFreeService {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<AppSettings, String> {
         self.db.save_settings(settings)?;
+        if settings.steam_cef_enabled {
+            let _ = ensure_debug_flag(&settings.steam_path);
+        } else {
+            let _ = remove_debug_flag(&settings.steam_path);
+        }
         self.db.load_settings().map(mask_settings_for_ui)
     }
 
@@ -1482,13 +1530,14 @@ impl KeepFreeService {
         Ok((summary, items))
     }
 
-    /// Fetch an achievement icon from Steam/GOG CDN with local disk caching and a 2 MB size cap.
+    /// Fetch an achievement icon from Steam/GOG CDN with local disk caching and a strict 2 MB streaming cap.
     pub async fn fetch_achievement_icon(&self, raw_url: &str) -> Result<Vec<u8>, String> {
+        prune_icon_cache_once();
         let safe_url = validate_achievement_icon_url(raw_url)?;
         let cache_file = icon_cache_dir().map(|d| d.join(format!("{}.img", fnv1a_64_hex(&safe_url))));
         if let Some(ref path) = cache_file {
             if let Ok(bytes) = tokio::fs::read(path).await {
-                if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                if !bytes.is_empty() && bytes.len() <= MAX_ICON_BYTES {
                     return Ok(bytes);
                 }
             }
@@ -1514,14 +1563,29 @@ impl KeepFreeService {
         if !resp.status().is_success() {
             return Err(format!("Icon HTTP {}", resp.status()));
         }
-        let bytes = resp
-            .bytes()
+        if let Some(cl) = resp.content_length() {
+            if cl == 0 || cl > MAX_ICON_BYTES as u64 {
+                return Err("Icon size out of bounds".to_string());
+            }
+        }
+        let mut vec = Vec::with_capacity(
+            resp.content_length()
+                .map(|n| (n as usize).min(MAX_ICON_BYTES))
+                .unwrap_or(16 * 1024),
+        );
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("Icon read failed: {}", e))?;
-        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            .map_err(|e| format!("Icon read failed: {}", e))?
+        {
+            if vec.len().saturating_add(chunk.len()) > MAX_ICON_BYTES {
+                return Err("Icon size out of bounds".to_string());
+            }
+            vec.extend_from_slice(&chunk);
+        }
+        if vec.is_empty() {
             return Err("Icon size out of bounds".to_string());
         }
-        let vec = bytes.to_vec();
         if let Some(ref path) = cache_file {
             if let Some(parent) = path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
@@ -1683,6 +1747,10 @@ impl KeepFreeService {
         let mut failed = 0usize;
         let mut consecutive_rate_limits = 0usize;
         let mut cancelled = false;
+        let shared_cef_session: Option<Arc<std::sync::Mutex<Option<CefSession>>>> =
+            steam_cef_addr
+                .as_ref()
+                .map(|_| Arc::new(std::sync::Mutex::new(None)));
 
         for (idx, (game_id, title)) in targets.into_iter().enumerate() {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -1707,11 +1775,12 @@ impl KeepFreeService {
             let (summary, items) = match platform {
                 AchievementPlatform::Steam => {
                     let appid = game_id.parse::<u32>().unwrap_or(0);
-                    fetch_steam_game_achievements_with_cef(
+                    fetch_steam_game_achievements_with_session(
                         &self.http,
                         &settings,
                         appid,
                         steam_cef_addr.as_deref(),
+                        shared_cef_session.as_ref().map(Arc::clone),
                     )
                     .await
                 }

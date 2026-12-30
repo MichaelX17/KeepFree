@@ -7,6 +7,7 @@ Concise structural map of KeepFree v0.2.0. Keep <=200 lines; no code snippets >5
 - `crates/keepfree-core` — Domain logic, SQLite persistence, Steam/GOG clients, matcher, CSV/JSON export.
   - `src/db.rs`: Bundled SQLite (WAL mode) init, schema, queries, settings/overrides/achievements storage.
   - `src/models.rs`: Shared domain structs (`Game`, `Override`, `Achievement`, sync/status types).
+  - `src/secrets.rs`: OS keyring storage (`keyring` v3) for GOG OAuth tokens and Steam API key.
   - `src/service.rs`: High-level orchestration tying Steam, GOG, matcher, and DB together.
   - `src/matcher.rs`: Title/year/ID matching between Steam catalog and GOG catalog.
   - `src/export.rs`: Library/comparison export routines.
@@ -40,7 +41,7 @@ Concise structural map of KeepFree v0.2.0. Keep <=200 lines; no code snippets >5
 
 Initialized in `crates/keepfree-core/src/db.rs` (`WAL`, `synchronous=NORMAL`, `busy_timeout=5000`):
 
-- `settings (key PK, value)` — App settings and GOG OAuth tokens (currently plaintext JSON; see `BL-005`).
+- `settings (key PK, value)` — App settings and non-secret connection flags (GOG OAuth tokens & Steam API key stored in OS keyring via `secrets.rs`, with headless fallback).
 - `games (steam_appid PK, title, owned_on_steam, on_wishlist, on_gog_wishlist, playtime_minutes, steam_*, gog_*, match_status, match_reason, owned_on_gog_auto, owned_gog_id, updated_at)` — Canonical game library and Steam/GOG price/match metadata.
 - `overrides (steam_appid PK, manual_match_status, manual_owned_on_gog, skipped, manual_gog_url, updated_at)` — User manual match/ownership overrides.
 - `achievement_summaries (platform, game_id -> PK, resolved_client_id, total_count, unlocked_count, status, last_error, last_synced_at)` — Per-game achievement sync status.
@@ -49,5 +50,5 @@ Initialized in `crates/keepfree-core/src/db.rs` (`WAL`, `synchronous=NORMAL`, `b
 ## External Dependencies
 
 - **GUI**: `eframe`/`egui` 0.31, `egui-notify`, `egui-phosphor`, `rfd`.
-- **Core**: `tokio` 1, `reqwest` 0.12 (`rustls-tls`, `json`, `gzip`), `rusqlite` 0.32 (`bundled`), `serde`/`serde_json`, `chrono`, `csv`, `regex`, `thiserror`, `dirs`, `futures`.
+- **Core**: `tokio` 1, `reqwest` 0.12 (`rustls-tls`, `json`, `gzip`), `rusqlite` 0.32 (`bundled`), `keyring` 3, `serde`/`serde_json`, `chrono`, `csv`, `regex`, `thiserror`, `dirs`, `futures`.
 - **Login Helper**: `wry` 0.55 (`webkit2gtk`/`gtk3` on Linux, WebView2/`tao` on Windows).

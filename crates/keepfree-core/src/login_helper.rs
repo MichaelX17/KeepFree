@@ -57,11 +57,17 @@ pub fn find_login_helper() -> Option<PathBuf> {
         }
     }
 
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(name))
-            .find(|p| p.is_file())
-    })
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(name))
+                .find(|p| p.is_file())
+        })
+    }
+
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 /// Guard the child process so it terminates if KeepFree exits unexpectedly.

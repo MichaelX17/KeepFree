@@ -2,6 +2,7 @@ use crate::models::{
     AchievementGameSummary, AchievementPlatform, AchievementRecord, AchievementSyncStatus,
     AppSettings, GameRecord, GogOAuthSession, MatchStatus,
 };
+use crate::secrets::{delete_secret, load_secret, save_secret, KEY_GOG_OAUTH, KEY_STEAM_API_KEY};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::Path;
@@ -210,8 +211,15 @@ impl Database {
                     settings.resolved_steam_id = if row.1.is_empty() { None } else { Some(row.1) }
                 }
                 "steam_api_key" => {
-                    settings.has_steam_api_key = !row.1.trim().is_empty();
-                    settings.steam_api_key = row.1;
+                    if !row.1.trim().is_empty() {
+                        settings.has_steam_api_key = true;
+                        settings.steam_api_key = row.1;
+                    }
+                }
+                "has_steam_api_key" => {
+                    if row.1 == "1" || row.1 == "true" {
+                        settings.has_steam_api_key = true;
+                    }
                 }
                 "steam_path" => {
                     if !row.1.is_empty() {
@@ -224,6 +232,16 @@ impl Database {
                     }
                 }
                 "gog_username" => settings.gog_username = row.1,
+                "gog_oauth_connected" => {
+                    if row.1 == "1" || row.1 == "true" {
+                        settings.gog_oauth_connected = true;
+                    }
+                }
+                "gog_oauth_username" => {
+                    if !row.1.trim().is_empty() {
+                        settings.gog_oauth_username = Some(row.1);
+                    }
+                }
                 "gog_oauth_session" => {
                     if let Ok(sess) = serde_json::from_str::<GogOAuthSession>(&row.1) {
                         settings.gog_oauth_connected = !sess.refresh_token.is_empty()
@@ -267,6 +285,39 @@ impl Database {
                 _ => {}
             }
         }
+        drop(stmt);
+
+        // Load Steam Web API key from OS keyring (migrating legacy plaintext SQLite row if found).
+        if let Ok(Some(kr_key)) = load_secret(KEY_STEAM_API_KEY) {
+            if !kr_key.trim().is_empty() {
+                settings.steam_api_key = kr_key;
+                settings.has_steam_api_key = true;
+            }
+        } else if !settings.steam_api_key.trim().is_empty()
+            && save_secret(KEY_STEAM_API_KEY, settings.steam_api_key.trim()).is_ok()
+        {
+            let _ = conn.execute("DELETE FROM settings WHERE key = 'steam_api_key'", []);
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('has_steam_api_key', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        }
+
+        // Reflect GOG OAuth presence from OS keyring if metadata wasn't written yet.
+        if !settings.gog_oauth_connected {
+            if let Ok(Some(raw)) = load_secret(KEY_GOG_OAUTH) {
+                if let Ok(sess) = serde_json::from_str::<GogOAuthSession>(&raw) {
+                    settings.gog_oauth_connected =
+                        !sess.refresh_token.is_empty() || !sess.access_token.is_empty();
+                    settings.gog_oauth_username = if sess.username.is_empty() {
+                        Some(sess.user_id)
+                    } else {
+                        Some(sess.username)
+                    };
+                }
+            }
+        }
         Ok(settings)
     }
 
@@ -275,14 +326,34 @@ impl Database {
         let effective_api_key: String = if !settings.steam_api_key.trim().is_empty() {
             settings.steam_api_key.trim().to_string()
         } else if settings.has_steam_api_key {
-            conn.query_row(
-                "SELECT value FROM settings WHERE key = 'steam_api_key'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap_or_default()
+            load_secret(KEY_STEAM_API_KEY)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    conn.query_row(
+                        "SELECT value FROM settings WHERE key = 'steam_api_key'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap_or_default()
+                })
         } else {
             String::new()
+        };
+
+        let mut sqlite_api_key = "";
+        let has_key_flag = if effective_api_key.is_empty() {
+            let _ = delete_secret(KEY_STEAM_API_KEY);
+            let _ = conn.execute("DELETE FROM settings WHERE key = 'steam_api_key'", []);
+            "0"
+        } else if save_secret(KEY_STEAM_API_KEY, &effective_api_key).is_ok() {
+            let _ = conn.execute("DELETE FROM settings WHERE key = 'steam_api_key'", []);
+            "1"
+        } else {
+            // Fallback for headless/minimal environments without an OS keyring daemon
+            sqlite_api_key = effective_api_key.as_str();
+            "1"
         };
 
         let pairs = [
@@ -291,7 +362,7 @@ impl Database {
                 "resolved_steam_id",
                 settings.resolved_steam_id.as_deref().unwrap_or(""),
             ),
-            ("steam_api_key", effective_api_key.as_str()),
+            ("has_steam_api_key", has_key_flag),
             ("steam_path", settings.steam_path.as_str()),
             ("heroic_library_path", settings.heroic_library_path.as_str()),
             ("gog_username", settings.gog_username.as_str()),
@@ -325,27 +396,70 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+        if !sqlite_api_key.is_empty() {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('steam_api_key', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![sqlite_api_key],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
     pub fn save_gog_oauth(&self, session: &GogOAuthSession) -> Result<(), String> {
         let raw = serde_json::to_string(session).map_err(|e| e.to_string())?;
-        self.set_setting_raw("gog_oauth_session", &raw)
+        let display_user = if session.username.is_empty() {
+            session.user_id.as_str()
+        } else {
+            session.username.as_str()
+        };
+        self.set_setting_raw("gog_oauth_connected", "1")?;
+        self.set_setting_raw("gog_oauth_username", display_user)?;
+        if save_secret(KEY_GOG_OAUTH, &raw).is_ok() {
+            // Remove any legacy plaintext token row from SQLite once persisted in OS keyring.
+            let _ = self.delete_setting_raw("gog_oauth_session");
+            Ok(())
+        } else {
+            // Fallback for headless/minimal environments without an OS keyring daemon.
+            self.set_setting_raw("gog_oauth_session", &raw)
+        }
     }
 
     pub fn load_gog_oauth(&self) -> Result<Option<GogOAuthSession>, String> {
+        if let Ok(Some(raw)) = load_secret(KEY_GOG_OAUTH) {
+            if !raw.trim().is_empty() {
+                return serde_json::from_str::<GogOAuthSession>(&raw)
+                    .map(Some)
+                    .map_err(|e| format!("Corrupt GOG OAuth session in keyring: {}", e));
+            }
+        }
         let Some(raw) = self.get_setting_raw("gog_oauth_session")? else {
             return Ok(None);
         };
         if raw.trim().is_empty() {
             return Ok(None);
         }
-        serde_json::from_str::<GogOAuthSession>(&raw)
-            .map(Some)
-            .map_err(|e| format!("Corrupt GOG OAuth session in DB: {}", e))
+        let sess = serde_json::from_str::<GogOAuthSession>(&raw)
+            .map_err(|e| format!("Corrupt GOG OAuth session in DB: {}", e))?;
+        // Auto-migrate legacy plaintext SQLite session to OS keyring.
+        if save_secret(KEY_GOG_OAUTH, &raw).is_ok() {
+            let display_user = if sess.username.is_empty() {
+                sess.user_id.as_str()
+            } else {
+                sess.username.as_str()
+            };
+            let _ = self.set_setting_raw("gog_oauth_connected", "1");
+            let _ = self.set_setting_raw("gog_oauth_username", display_user);
+            let _ = self.delete_setting_raw("gog_oauth_session");
+        }
+        Ok(Some(sess))
     }
 
     pub fn clear_gog_oauth(&self) -> Result<(), String> {
+        let _ = delete_secret(KEY_GOG_OAUTH);
+        let _ = self.delete_setting_raw("gog_oauth_connected");
+        let _ = self.delete_setting_raw("gog_oauth_username");
         self.delete_setting_raw("gog_oauth_session")
     }
 

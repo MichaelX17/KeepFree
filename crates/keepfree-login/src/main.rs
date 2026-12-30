@@ -104,8 +104,15 @@ fn parse_args(args: &[String]) -> Result<LaunchConfig, String> {
             "--url" => {
                 let val = it.next().ok_or("--url requires a value")?;
                 let parsed = Url::parse(val).map_err(|e| format!("invalid --url: {e}"))?;
-                if parsed.scheme() != "https" {
-                    return Err("--url must use https://".into());
+                let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+                let allowed_host = host == "gog.com"
+                    || host.ends_with(".gog.com")
+                    || host == "steampowered.com"
+                    || host.ends_with(".steampowered.com")
+                    || host == "steamcommunity.com"
+                    || host.ends_with(".steamcommunity.com");
+                if parsed.scheme() != "https" || !allowed_host {
+                    return Err("--url must be an https:// Steam or GOG URL".into());
                 }
                 url = Some(val.clone());
             }
@@ -538,6 +545,14 @@ mod tests {
             "gog".into(),
             "--url".into(),
             "http://insecure.example".into()
+        ])
+        .is_err());
+
+        assert!(parse_args(&[
+            "--store".into(),
+            "gog".into(),
+            "--url".into(),
+            "https://evil.example/phish".into()
         ])
         .is_err());
     }

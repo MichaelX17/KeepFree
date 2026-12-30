@@ -4,6 +4,7 @@ pub mod gog;
 pub mod login_helper;
 pub mod matcher;
 pub mod models;
+pub mod secrets;
 pub mod service;
 pub mod steam;
 

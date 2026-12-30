@@ -2,13 +2,13 @@ use crate::models::{
     AchievementGameSummary, AchievementPlatform, AchievementRecord, AchievementSyncStatus,
     AppSettings, SteamCefAccess,
 };
-use crate::steam::cef_client::{check_access, read_achievements_from_cef_at_addr};
+use crate::steam::cef_client::{check_access, read_achievements_from_cef_at_addr, CefSession};
 use chrono::Utc;
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -473,6 +473,17 @@ pub async fn fetch_steam_game_achievements_with_cef(
     appid: u32,
     cef_addr: Option<&str>,
 ) -> (AchievementGameSummary, Vec<AchievementRecord>) {
+    fetch_steam_game_achievements_with_session(client, settings, appid, cef_addr, None).await
+}
+
+/// Same as `fetch_steam_game_achievements_with_cef`, reusing a persistent `CefSession` WebSocket when provided.
+pub async fn fetch_steam_game_achievements_with_session(
+    client: &Client,
+    settings: &AppSettings,
+    appid: u32,
+    cef_addr: Option<&str>,
+    shared_session: Option<Arc<Mutex<Option<CefSession>>>>,
+) -> (AchievementGameSummary, Vec<AchievementRecord>) {
     let game_id = appid.to_string();
     let now = Utc::now().to_rfc3339();
     let mut errors: Vec<String> = Vec::new();
@@ -481,7 +492,28 @@ pub async fn fetch_steam_game_achievements_with_cef(
     if let Some(addr) = cef_addr {
         let addr_owned = addr.to_string();
         let cef_res = tokio::task::spawn_blocking(move || {
-            read_achievements_from_cef_at_addr(&addr_owned, appid)
+            if let Some(sess_lock) = shared_session {
+                let mut guard = sess_lock.lock().map_err(|e| e.to_string())?;
+                if guard.is_none() {
+                    *guard = Some(CefSession::connect(&addr_owned)?);
+                }
+                let attempt = guard.as_mut().unwrap().read_achievements(appid);
+                match attempt {
+                    Ok(items) => Ok(items),
+                    Err(_) => {
+                        // Reconnect once in case Steam closed the idle WebSocket
+                        *guard = None;
+                        let mut fresh = CefSession::connect(&addr_owned)?;
+                        let retry = fresh.read_achievements(appid);
+                        if retry.is_ok() {
+                            *guard = Some(fresh);
+                        }
+                        retry
+                    }
+                }
+            } else {
+                read_achievements_from_cef_at_addr(&addr_owned, appid)
+            }
         })
         .await
         .map_err(|e| format!("CEF worker failed: {}", e))

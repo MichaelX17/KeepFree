@@ -13,7 +13,6 @@ path = "src/main.rs"
 keepfree-core = { path = "../keepfree-core" }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui = "0.31"
-egui_extras = { version = "0.31", features = ["all_loaders"] }
 egui-notify = "0.19"
 egui-phosphor = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

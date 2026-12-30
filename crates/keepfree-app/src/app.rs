@@ -1660,8 +1660,9 @@ fn compute_filtered_indices(games: &[GameRecord], key: &FilterKey) -> Vec<usize>
             }
             SortField::Title => a
                 .title
-                .to_ascii_lowercase()
-                .cmp(&b.title.to_ascii_lowercase()),
+                .bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .cmp(b.title.bytes().map(|b| b.to_ascii_lowercase())),
         };
         if desc {
             ord.reverse()

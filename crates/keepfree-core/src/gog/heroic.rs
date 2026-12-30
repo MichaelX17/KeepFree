@@ -3,7 +3,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ pub struct HeroicGogLibrary {
     pub normalized_titles: HashSet<String>,
     pub base_titles: HashSet<String>,
     pub app_ids: HashSet<String>,
+    norm_to_id: HashMap<String, String>,
+    base_to_id: HashMap<String, String>,
     pub count: usize,
 }
 
@@ -32,6 +34,8 @@ impl HeroicGogLibrary {
             normalized_titles: HashSet::new(),
             base_titles: HashSet::new(),
             app_ids: HashSet::new(),
+            norm_to_id: HashMap::new(),
+            base_to_id: HashMap::new(),
             count: 0,
         }
     }
@@ -50,6 +54,10 @@ impl HeroicGogLibrary {
             || self.normalized_titles.contains(&norm);
         if !id.is_empty() {
             self.app_ids.insert(id.clone());
+            self.norm_to_id.entry(norm.clone()).or_insert_with(|| id.clone());
+            if !base.is_empty() {
+                self.base_to_id.entry(base.clone()).or_insert_with(|| id.clone());
+            }
         }
         self.normalized_titles.insert(norm);
         if !base.is_empty() {
@@ -86,17 +94,15 @@ impl HeroicGogLibrary {
         }
         let check_against = |target: &str| -> Option<String> {
             let norm = normalize_title(target);
-            let base = normalize_title(&strip_edition_suffix(target));
-            for item in &self.items {
-                if item.id.is_empty() {
-                    continue;
+            if !norm.is_empty() {
+                if let Some(id) = self.norm_to_id.get(&norm) {
+                    return Some(id.clone());
                 }
-                let item_norm = normalize_title(&item.title);
-                let item_base = normalize_title(&strip_edition_suffix(&item.title));
-                if (!norm.is_empty() && item_norm == norm)
-                    || (!base.is_empty() && item_base == base)
-                {
-                    return Some(item.id.clone());
+            }
+            let base = normalize_title(&strip_edition_suffix(target));
+            if !base.is_empty() {
+                if let Some(id) = self.base_to_id.get(&base) {
+                    return Some(id.clone());
                 }
             }
             None
@@ -349,4 +355,34 @@ pub fn synthetic_gog_owned_appid(gog_id: &str, slug: &str) -> u32 {
         hash = hash.wrapping_mul(16777619);
     }
     2_000_000_000 + (hash % 999_999_999)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_owned_id_indexed_lookups() {
+        let mut lib = HeroicGogLibrary::empty();
+        lib.add_item("1207664643".into(), "The Witcher 3: Wild Hunt - Complete Edition".into());
+        lib.add_item("1454315831".into(), "Hollow Knight".into());
+
+        // Exact ID match
+        assert_eq!(
+            lib.find_owned_id(Some("1454315831"), "Other", None).as_deref(),
+            Some("1454315831")
+        );
+        // Normalized title match
+        assert_eq!(
+            lib.find_owned_id(None, "Hollow Knight™", None).as_deref(),
+            Some("1454315831")
+        );
+        // Edition-stripped base title match
+        assert_eq!(
+            lib.find_owned_id(None, "The Witcher 3: Wild Hunt", None).as_deref(),
+            Some("1207664643")
+        );
+        // Unknown title
+        assert_eq!(lib.find_owned_id(None, "Unowned Game", None), None);
+    }
 }

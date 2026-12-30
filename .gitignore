@@ -1,24 +1,49 @@
-# Rust build artifacts & release bundles
+# Rust build artifacts, profiling & release bundles
 target/
 *.rs.bk
 *.pdb
 *.AppImage
+*.AppDir/
 *.deb
+*.rpm
+*.exe
+*.msi
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
 release_notes.md
+SHA256SUMS.txt
 
-# Local SQLite databases & exported reports
+# Python bytecode & caches (from skill verify scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local SQLite databases, icon caches, backups & exported reports
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
+*.bak
+*.orig
+*.tmp
+*.temp
+icon_cache/
 keepfree_report.*
 
-# Environment & local secrets
+# Environment, local secrets & private agent overrides
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.claude/settings.local.json
 
 # Logs
 *.log
@@ -37,5 +62,6 @@ keepfree_report.*
 
 # OS metadata
 .DS_Store
+._*
 Thumbs.db
 Desktop.ini

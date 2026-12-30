@@ -19,17 +19,19 @@ Append-only log. Prune decision/handoff entries older than 30 days. Hard cap: 15
 - 2026-12-29: Selected zero-dependency Python 3 for `.agents/skills/{backend,design,structure,debug}/verify.py`.
 - 2026-12-29: Removed legacy v0.1.0 Tauri/React files (`src/`, `src-tauri/`, `public/`, Node/Vite/pnpm manifests), migrated `.github/workflows/release.yml` to native AppImage packaging, added `.github/workflows/ci.yml`, and fixed all workspace clippy lints + `tokio/fs`.
 
+- 2026-12-29: Completed performance & security audit hardening (`BL-005`): moved GOG OAuth & Steam API key to OS keyring (`secrets.rs`), gated Steam CEF debug flag behind explicit opt-in, pinned `appimagetool` 1.9.1 with SHA-256 + `SHA256SUMS.txt` in release CI, indexed `HeroicGogLibrary::find_owned_id` to O(1), added persistent `CefSession` WebSocket reuse, and offloaded blocking DB/FS work in `worker.rs`.
+
 ## Last Handoff
 
 - **AI**: Antigravity (Gemini)
-- **Timestamp**: 2026-12-29T19:26:00-04:00
+- **Timestamp**: 2026-12-29T20:02:00-04:00
 - **Summary**:
-  1. Fixed `tokio/fs` in `Cargo.toml` and all clippy `-D warnings` lints across `keepfree-core` and `keepfree-app` (`BL-007`).
-  2. Added `.github/workflows/ci.yml` (`BL-002`) and migrated `.github/workflows/release.yml` to native `keepfree` + `keepfree-login` AppImage packaging (`BL-003`).
-  3. Removed all legacy Tauri/React files (`BL-004`), updated docs/README/.gitignore, verified all 4 skill scripts, and committed the native v0.2.0 workspace locally (`BL-001`; not pushed).
+  1. Security hardening: OS keyring (`secrets.rs`, `BL-005`), read-only CEF startup check + explicit opt-in/opt-out flag handling, streaming 2 MiB icon cap + 64 MiB cache pruning, bounded HTTP/WS reads & TCP connect timeouts in `cef_client.rs`, host allowlists on `keepfree-login --url` and GOG manifest links, release-only co-located `keepfree-login`, pinned `appimagetool` 1.9.1 + SHA-256 + `SHA256SUMS.txt`.
+  2. Performance hardening: O(1) indexed `HeroicGogLibrary::find_owned_id`, persistent `CefSession` WebSocket reuse across achievement scans, `spawn_blocking` offload + 8-permit icon semaphore in `worker.rs`, zero-alloc ASCII case-insensitive title sort, removed unused `egui_extras`.
+  3. Verified `cargo clippy --workspace --all-targets -- -D warnings`, all 31 unit tests, and all 4 skill verify scripts.
 
 ## Next 3 Actions
 
-1. Review local commit and push `production` when ready (requires explicit user approval).
-2. Move GOG OAuth tokens from plaintext SQLite `settings` to OS keyring (`BL-005`).
-3. Split `crates/keepfree-app/src/ui/achievements.rs` (~2.6k LOC) into submodules with unit tests (`BL-006`).
+1. Review local changes and commit/push `production` when ready (requires explicit user approval).
+2. Split `crates/keepfree-app/src/ui/achievements.rs` (~2.6k LOC) into submodules with unit tests (`BL-006`).
+3. Consider pinning GitHub Actions in `.github/workflows/{ci,release}.yml` to full commit SHAs.

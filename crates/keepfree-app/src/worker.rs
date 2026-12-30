@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -127,6 +128,7 @@ pub struct BackgroundWorker {
     rx: Receiver<WorkerEvent>,
     ctx: egui::Context,
     scan_cancel: Arc<AtomicBool>,
+    icon_semaphore: Arc<Semaphore>,
 }
 
 impl BackgroundWorker {
@@ -146,6 +148,7 @@ impl BackgroundWorker {
             rx,
             ctx,
             scan_cancel: Arc::new(AtomicBool::new(false)),
+            icon_semaphore: Arc::new(Semaphore::new(8)),
         }
     }
 
@@ -162,6 +165,7 @@ impl BackgroundWorker {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let scan_cancel = Arc::clone(&self.scan_cancel);
+        let icon_semaphore = Arc::clone(&self.icon_semaphore);
         let emit = move |ev: WorkerEvent| {
             let _ = tx.send(ev);
             ctx.request_repaint();
@@ -170,8 +174,15 @@ impl BackgroundWorker {
         self.runtime.spawn(async move {
             match cmd {
                 WorkerCommand::LoadInitial => {
-                    let games = svc.list_games().unwrap_or_default();
-                    let settings = svc.get_settings().unwrap_or_default();
+                    let s = Arc::clone(&svc);
+                    let (games, settings) = tokio::task::spawn_blocking(move || {
+                        (
+                            s.list_games().unwrap_or_default(),
+                            s.get_settings().unwrap_or_default(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
                     emit(WorkerEvent::DataLoaded { games, settings });
                 }
                 WorkerCommand::CheckSteamCef => {
@@ -223,31 +234,58 @@ impl BackgroundWorker {
                     emit(WorkerEvent::PasteFinished(res));
                 }
                 WorkerCommand::SaveSettings(settings) => {
-                    let res = svc.save_settings(&settings);
+                    let s = Arc::clone(&svc);
+                    let res = tokio::task::spawn_blocking(move || s.save_settings(&settings))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Worker panicked: {}", e)));
                     emit(WorkerEvent::SettingsSaved(res));
                 }
                 WorkerCommand::ClearLibrary => {
-                    let res = svc.clear_library();
-                    if res.is_ok() {
-                        let games = svc.list_games().unwrap_or_default();
-                        let settings = svc.get_settings().unwrap_or_default();
+                    let s = Arc::clone(&svc);
+                    let (res, reloaded) = tokio::task::spawn_blocking(move || {
+                        let res = s.clear_library();
+                        let reloaded = if res.is_ok() {
+                            Some((
+                                s.list_games().unwrap_or_default(),
+                                s.get_settings().unwrap_or_default(),
+                            ))
+                        } else {
+                            None
+                        };
+                        (res, reloaded)
+                    })
+                    .await
+                    .unwrap_or_else(|e| (Err(format!("Worker panicked: {}", e)), None));
+                    if let Some((games, settings)) = reloaded {
                         emit(WorkerEvent::DataLoaded { games, settings });
                     }
                     emit(WorkerEvent::LibraryCleared(res));
                 }
                 WorkerCommand::DetectLocalSteamAccounts(path) => {
-                    let res = svc.detect_local_steam_accounts(path);
+                    let s = Arc::clone(&svc);
+                    let res =
+                        tokio::task::spawn_blocking(move || s.detect_local_steam_accounts(path))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Worker panicked: {}", e)));
                     emit(WorkerEvent::LocalSteamAccountsDetected(res));
                 }
                 WorkerCommand::DetectLocalGogLibrary => {
-                    let res = svc.detect_local_gog_library();
+                    let s = Arc::clone(&svc);
+                    let res = tokio::task::spawn_blocking(move || s.detect_local_gog_library())
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Worker panicked: {}", e)));
                     emit(WorkerEvent::LocalGogDetected(res));
                 }
                 WorkerCommand::SetMatchOverride {
                     steam_appid,
                     status,
                 } => {
-                    if let Err(e) = svc.set_match_override(steam_appid, status) {
+                    let s = Arc::clone(&svc);
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                        s.set_match_override(steam_appid, status)
+                    })
+                    .await
+                    {
                         emit(WorkerEvent::OverrideError(e));
                     }
                 }
@@ -256,16 +294,33 @@ impl BackgroundWorker {
                     status,
                     gog_url,
                 } => {
-                    let res = svc.set_manual_gog_override(steam_appid, status, gog_url);
-                    if res.is_ok() {
-                        let games = svc.list_games().unwrap_or_default();
-                        let settings = svc.get_settings().unwrap_or_default();
+                    let s = Arc::clone(&svc);
+                    let (res, reloaded) = tokio::task::spawn_blocking(move || {
+                        let res = s.set_manual_gog_override(steam_appid, status, gog_url);
+                        let reloaded = if res.is_ok() {
+                            Some((
+                                s.list_games().unwrap_or_default(),
+                                s.get_settings().unwrap_or_default(),
+                            ))
+                        } else {
+                            None
+                        };
+                        (res, reloaded)
+                    })
+                    .await
+                    .unwrap_or_else(|e| (Err(format!("Worker panicked: {}", e)), None));
+                    if let Some((games, settings)) = reloaded {
                         emit(WorkerEvent::DataLoaded { games, settings });
                     }
                     emit(WorkerEvent::ManualOverrideSaved(res));
                 }
                 WorkerCommand::ToggleOwnedOnGog { steam_appid, owned } => {
-                    if let Err(e) = svc.toggle_owned_on_gog(steam_appid, owned) {
+                    let s = Arc::clone(&svc);
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                        s.toggle_owned_on_gog(steam_appid, owned)
+                    })
+                    .await
+                    {
                         emit(WorkerEvent::OverrideError(e));
                     }
                 }
@@ -273,16 +328,29 @@ impl BackgroundWorker {
                     steam_appid,
                     skipped,
                 } => {
-                    if let Err(e) = svc.toggle_skipped(steam_appid, skipped) {
+                    let s = Arc::clone(&svc);
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                        s.toggle_skipped(steam_appid, skipped)
+                    })
+                    .await
+                    {
                         emit(WorkerEvent::OverrideError(e));
                     }
                 }
                 WorkerCommand::ExportToPath { path, format } => {
-                    let res = svc.export_report(&path, format);
+                    let s = Arc::clone(&svc);
+                    let res =
+                        tokio::task::spawn_blocking(move || s.export_report(&path, format))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Worker panicked: {}", e)));
                     emit(WorkerEvent::ExportFinished(res));
                 }
                 WorkerCommand::ExportToDesktop(format) => {
-                    let res = svc.export_report_to_desktop(format);
+                    let s = Arc::clone(&svc);
+                    let res =
+                        tokio::task::spawn_blocking(move || s.export_report_to_desktop(format))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Worker panicked: {}", e)));
                     emit(WorkerEvent::ExportFinished(res));
                 }
                 WorkerCommand::StartGogWindowLogin => {
@@ -407,9 +475,12 @@ impl BackgroundWorker {
                     }
                 }
                 WorkerCommand::LoadAchievementSummaries(platform) => {
-                    let summaries = svc
-                        .list_achievement_summaries(platform)
-                        .unwrap_or_default();
+                    let s = Arc::clone(&svc);
+                    let summaries = tokio::task::spawn_blocking(move || {
+                        s.list_achievement_summaries(platform).unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
                     emit(WorkerEvent::AchievementSummariesLoaded {
                         platform,
                         summaries,
@@ -420,9 +491,14 @@ impl BackgroundWorker {
                     game_id,
                     force_refresh,
                 } => {
-                    let (cached_summary, cached_items) = svc
-                        .list_game_achievements(platform, &game_id)
-                        .unwrap_or((None, Vec::new()));
+                    let s = Arc::clone(&svc);
+                    let gid = game_id.clone();
+                    let (cached_summary, cached_items) = tokio::task::spawn_blocking(move || {
+                        s.list_game_achievements(platform, &gid)
+                            .unwrap_or((None, Vec::new()))
+                    })
+                    .await
+                    .unwrap_or((None, Vec::new()));
                     let needs_fetch = force_refresh
                         || cached_summary.as_ref().is_none_or(|s| {
                             matches!(
@@ -467,6 +543,9 @@ impl BackgroundWorker {
                 }
                 WorkerCommand::CancelAchievementScan => {}
                 WorkerCommand::FetchAchievementIcon { url } => {
+                    let Ok(_permit) = icon_semaphore.acquire_owned().await else {
+                        return;
+                    };
                     let decoded = match svc.fetch_achievement_icon(&url).await {
                         Ok(bytes) => tokio::task::spawn_blocking(move || {
                             let img = image::load_from_memory(&bytes).ok()?;
